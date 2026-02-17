@@ -53,6 +53,12 @@ volatile int pgl_idb_status;
 // TODO: log sync start failures and ask to repair/clean up db.
 volatile int async_restart = 1;
 
+#define PGL_MAX_EXTRA_POSTGRES_ARGS 128
+#define PGL_SINGLE_ARGV_MAX 128
+
+int pgl_extra_postgres_argc = 0;
+char *pgl_extra_postgres_argv[PGL_MAX_EXTRA_POSTGRES_ARGS];
+
 #define IDB_OK  0b11111110
 #define IDB_FAILED  0b0001
 #define IDB_CALLED  0b0010
@@ -109,6 +115,8 @@ static void
 main_pre(int argc, char *argv[]) {
     char key[256];
     int i = 0;
+
+    pgl_extra_postgres_argc = 0;
 // extra env is always after normal args
     PDEBUG("# ============= extra argv dump ==================\n");
     {
@@ -127,6 +135,17 @@ main_pre(int argc, char *argv[]) {
     {
         for (; i < argc; i++) {
             const char *kv = argv[i];
+            if ((strcmp(kv, "-c") == 0) && (i + 1 < argc)) {
+                if (pgl_extra_postgres_argc + 2 >= PGL_MAX_EXTRA_POSTGRES_ARGS) {
+                    puts("Too many extra postgres startup args");
+                    break;
+                }
+                pgl_extra_postgres_argv[pgl_extra_postgres_argc++] = argv[i];
+                pgl_extra_postgres_argv[pgl_extra_postgres_argc++] = argv[i + 1];
+                i++;
+                continue;
+            }
+
             for (int sk = 0; sk < strlen(kv); sk++) {
                 if (sk > 255) {
                     puts("buffer overrun on extra env at:");
@@ -315,6 +334,68 @@ main_post() {
     unsetenv("LC_ALL");
 }                               // main_post
 
+static int
+build_single_argv(char **single_argv, int max_args, char *prog, char *database) {
+    int i = 0;
+
+#define PUSH_ARG(arg) \
+    do { \
+        if (i >= max_args - 1) { \
+            puts("single_argv overflow while building backend args"); \
+            return -1; \
+        } \
+        single_argv[i++] = (arg); \
+    } while (0)
+
+    PUSH_ARG(prog);
+    PUSH_ARG("--single");
+    PUSH_ARG("-d");
+    PUSH_ARG("1");
+    PUSH_ARG("-B");
+    PUSH_ARG("16");
+    PUSH_ARG("-S");
+    PUSH_ARG("512");
+    PUSH_ARG("-f");
+    PUSH_ARG("siobtnmh");
+    PUSH_ARG("-D");
+    PUSH_ARG((char *) PGDATA);
+    PUSH_ARG("-F");
+    PUSH_ARG("-O");
+    PUSH_ARG("-j");
+    PUSH_ARG("-c");
+    PUSH_ARG("log_checkpoints=false");
+    PUSH_ARG("-c");
+    PUSH_ARG("search_path=pg_catalog");
+    PUSH_ARG("-c");
+    PUSH_ARG("exit_on_error=true");
+    PUSH_ARG("-c");
+    PUSH_ARG("ignore_invalid_pages=on");
+    PUSH_ARG("-c");
+    PUSH_ARG("temp_buffers=8MB");
+    PUSH_ARG("-c");
+    PUSH_ARG("work_mem=4MB");
+    PUSH_ARG("-c");
+    PUSH_ARG("fsync=on");
+    PUSH_ARG("-c");
+    PUSH_ARG("synchronous_commit=on");
+    PUSH_ARG("-c");
+    PUSH_ARG("wal_buffers=4MB");
+    PUSH_ARG("-c");
+    PUSH_ARG("min_wal_size=80MB");
+    PUSH_ARG("-c");
+    PUSH_ARG("shared_buffers=128MB");
+
+    for (int arg_idx = 0; arg_idx < pgl_extra_postgres_argc; arg_idx++) {
+        PUSH_ARG(pgl_extra_postgres_argv[arg_idx]);
+    }
+
+    PUSH_ARG(database);
+    single_argv[i] = NULL;
+    return i;
+
+#undef PUSH_ARG
+}
+
 
 __attribute__ ((export_name("pgl_backend")))
      void pgl_backend() {
@@ -336,18 +417,15 @@ __attribute__ ((export_name("pgl_backend")))
         // main_post();
 #endif
         setenv("PGUSER", PGUSER, 1);
-        char *single_argv[] = {
-            WASM_PREFIX "/bin/postgres",
-            "--single",
-            "-d", "1",
-            "-B", "16", "-S", "512", "-f", "siobtnmh",
-            "-D", PGDATA,
-            "-F", "-O", "-j",
-            WASM_PGOPTS,
-            "template1",
-            NULL
-        };
-        int single_argc = sizeof(single_argv) / sizeof(char *) - 1;
+        char *single_argv[PGL_SINGLE_ARGV_MAX];
+        int single_argc =
+            build_single_argv(single_argv,
+                              PGL_SINGLE_ARGV_MAX,
+                              WASM_PREFIX "/bin/postgres",
+                              "template1");
+        if (single_argc < 0) {
+            return;
+        }
         optind = 1;
         RePostgresSingleUserMain(single_argc, single_argv, PGUSER);
 //        AsyncPostgresSingleUserMain(single_argc, single_argv, PGUSER, async_restart);
@@ -359,18 +437,14 @@ __attribute__ ((export_name("pgl_backend")))
 
     main_post();
 
-    char *single_argv[] = {
-        g_argv[0],
-        "--single",
-        "-d", "1",
-        "-B", "16", "-S", "512", "-f", "siobtnmh",
-        "-D", PGDATA,
-        "-F", "-O", "-j",
-        WASM_PGOPTS,
-        getenv("PGDATABASE"),
-        NULL
-    };
-    int single_argc = sizeof(single_argv) / sizeof(char *) - 1;
+    char *single_argv[PGL_SINGLE_ARGV_MAX];
+    int single_argc = build_single_argv(single_argv,
+                                        PGL_SINGLE_ARGV_MAX,
+                                        g_argv[0],
+                                        getenv("PGDATABASE"));
+    if (single_argc < 0) {
+        return;
+    }
     optind = 1;
 #if PGDEBUG
     fprintf(stdout, "\n\n\n# 387: resuming db with user '%s' instead of %s\n", PGUSER, getenv("PGUSER"));
